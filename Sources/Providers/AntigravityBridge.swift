@@ -39,21 +39,42 @@ enum AntigravityBridge {
 
     // MARK: - Finding it
 
-    /// The token is passed to the language server on its command line, so the
-    /// process table is the source of truth. There is no file to read: the
-    /// server is started with `--https_server_port 0`, meaning the port is
-    /// chosen at runtime and never written down.
-    static func discover(processTable: String? = nil, listeningPorts: ((Int) -> [Int])? = nil)
-        -> Endpoint? {
+    /// The token used to be passed on the command line, and since Antigravity
+    /// 2.36 it is written to `~/.gemini/antigravity*/daemon/hub_<port>.json`
+    /// while the server is started with `--read_host_bridge_token_from_stdin`.
+    /// Check the command line first (older builds and our own `Owned` server),
+    /// then match live `language_server` PIDs against daemon hub files, and
+    /// finally fall back to the `agy` CLI.
+    static func discover(
+        processTable: String? = nil,
+        listeningPorts: ((Int) -> [Int])? = nil,
+        daemonRoots: [URL]? = nil
+    ) -> Endpoint? {
         let table = processTable ?? run("/bin/ps", ["-Ao", "pid,command"])
         let lines = table.split(separator: "\n")
 
-        // The IDE's language server, which is the one that carries a token.
+        // The IDE's language server when it carries `--csrf_token` on the
+        // command line (older Antigravity builds and our own `Owned` server).
         if let line = lines.first(where: {
             $0.contains("language_server") && $0.contains("--csrf_token")
         }),
            let token = value(of: "--csrf_token", in: String(line)),
            let endpoint = endpoint(for: line, token: token, ports: listeningPorts) {
+            return endpoint
+        }
+
+        // Antigravity 2.36+ writes `hub_<port>.json` under
+        // `~/.gemini/antigravity*/daemon/` instead of passing `--csrf_token`.
+        let liveLanguageServerPIDs = lines.compactMap { line -> Int? in
+            guard line.contains("language_server") else { return nil }
+            return pid(from: line)
+        }
+        if !liveLanguageServerPIDs.isEmpty,
+           let endpoint = hubEndpoint(
+               in: daemonRoots ?? self.daemonRoots(),
+               liveLanguageServerPIDs: liveLanguageServerPIDs,
+               listeningPorts: listeningPorts
+           ) {
             return endpoint
         }
 
@@ -65,6 +86,83 @@ enum AntigravityBridge {
            let endpoint = endpoint(for: line, token: nil, ports: listeningPorts) {
             return endpoint
         }
+        return nil
+    }
+
+    private struct HubFile: Decodable {
+        let pid: Int?
+        let httpsPort: Int?
+        let httpPort: Int?
+        let csrfToken: String?
+    }
+
+    static func daemonRoots(home: URL = URL(fileURLWithPath: NSHomeDirectory())) -> [URL] {
+        let gemini = home.appendingPathComponent(".gemini")
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: gemini.path)) ?? []
+        return names
+            .filter { $0.hasPrefix("antigravity") }
+            .sorted()
+            .map { gemini.appendingPathComponent($0).appendingPathComponent("daemon") }
+            .filter { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
+    static func hubEndpoint(
+        in roots: [URL],
+        liveLanguageServerPIDs: [Int],
+        listeningPorts: ((Int) -> [Int])? = nil
+    ) -> Endpoint? {
+        guard !liveLanguageServerPIDs.isEmpty else { return nil }
+
+        let fileManager = FileManager.default
+        var candidates: [(modified: Date, url: URL)] = []
+        for root in roots {
+            guard let files = try? fileManager.contentsOfDirectory(
+                at: root,
+                includingPropertiesForKeys: [.contentModificationDateKey]
+            ) else { continue }
+            for url in files {
+                let name = url.lastPathComponent
+                guard name.hasPrefix("hub_"), name.hasSuffix(".json") else { continue }
+                let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey])
+                    .contentModificationDate) ?? .distantPast
+                candidates.append((modified: modified, url: url))
+            }
+        }
+
+        candidates.sort { lhs, rhs in
+            if lhs.modified != rhs.modified {
+                return lhs.modified > rhs.modified
+            }
+            return lhs.url.path < rhs.url.path
+        }
+
+        var portCache: [Int: [Int]] = [:]
+        func ports(for pid: Int) -> [Int] {
+            if let cached = portCache[pid] { return cached }
+            let resolved = listeningPorts?(pid) ?? self.listeningPorts(ofPID: pid)
+            portCache[pid] = resolved
+            return resolved
+        }
+
+        for candidate in candidates {
+            guard let data = try? Data(contentsOf: candidate.url),
+                  let hub = try? JSONDecoder().decode(HubFile.self, from: data),
+                  let token = hub.csrfToken, !token.isEmpty,
+                  let httpsPort = hub.httpsPort, httpsPort > 0
+            else { continue }
+
+            if let hubPID = hub.pid {
+                guard liveLanguageServerPIDs.contains(hubPID),
+                      ports(for: hubPID).contains(httpsPort)
+                else { continue }
+                return Endpoint(ports: [httpsPort], csrfToken: token)
+            }
+
+            if liveLanguageServerPIDs.contains(where: { ports(for: $0).contains(httpsPort) }) {
+                return Endpoint(ports: [httpsPort], csrfToken: token)
+            }
+        }
+
         return nil
     }
 
@@ -88,9 +186,10 @@ enum AntigravityBridge {
         return table.split(separator: "\n").contains(where: isACP)
     }
 
-    /// IDE runs as language_server with --csrf_token or Antigravity.app.
+    /// IDE runs as language_server with --csrf_token or --override_ide_name, or Antigravity.app.
     static func isIDE(_ line: Substring) -> Bool {
-        (line.contains("language_server") && line.contains("--csrf_token")) ||
+        (line.contains("language_server") &&
+            (line.contains("--csrf_token") || line.contains("--override_ide_name"))) ||
         line.contains("Antigravity.app")
     }
 
@@ -116,12 +215,14 @@ enum AntigravityBridge {
         }
     }
 
+    private static func pid(from line: Substring) -> Int? {
+        Int(line.trimmingCharacters(in: .whitespaces).split(separator: " ").first ?? "")
+    }
+
     private static func endpoint(
         for line: Substring, token: String?, ports listeningPorts: ((Int) -> [Int])?
     ) -> Endpoint? {
-        guard let pid = Int(line.trimmingCharacters(in: .whitespaces)
-            .split(separator: " ").first ?? "")
-        else { return nil }
+        guard let pid = pid(from: line) else { return nil }
 
         let ports = listeningPorts?(pid) ?? self.listeningPorts(ofPID: pid)
         guard !ports.isEmpty else { return nil }

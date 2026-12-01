@@ -736,6 +736,132 @@ final class AntigravityBridgeTests: XCTestCase {
         }
     }
 
+    func testDiscoverFindsAntigravity236ViaHubFile() throws {
+        let home = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("antigravity-hub-\(UUID().uuidString)")
+        let daemon = home.appendingPathComponent(".gemini/antigravity/daemon")
+        try FileManager.default.createDirectory(at: daemon, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let hubURL = daemon.appendingPathComponent("hub_50254.json")
+        try Data(#"{"pid":74576,"httpsPort":50253,"httpPort":50254,"lsVersion":"2.36.0","csrfToken":"live-token"}"#.utf8)
+            .write(to: hubURL)
+
+        let table = """
+        74576 /Applications/Antigravity.app/Contents/Resources/bin/language_server --standalone \
+        --override_ide_name antigravity --subclient_type hub --override_ide_version 2.36.0 \
+        --https_server_port 0 --app_data_dir antigravity --read_host_bridge_token_from_stdin
+        """
+
+        let endpoint = try XCTUnwrap(
+            AntigravityBridge.discover(
+                processTable: table,
+                listeningPorts: { pid in
+                    XCTAssertEqual(pid, 74576)
+                    return [50253, 50254]
+                },
+                daemonRoots: AntigravityBridge.daemonRoots(home: home)
+            )
+        )
+        XCTAssertEqual(endpoint.ports, [50253])
+        XCTAssertEqual(endpoint.csrfToken, "live-token")
+    }
+
+    func testDiscoverSkipsStaleAndInvalidHubFilesAndPrefersNewestLiveHub() throws {
+        let home = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("antigravity-hub-multi-\(UUID().uuidString)")
+        let daemonA = home.appendingPathComponent(".gemini/antigravity/daemon")
+        let daemonB = home.appendingPathComponent(".gemini/antigravity-ide/daemon")
+        try FileManager.default.createDirectory(at: daemonA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: daemonB, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let now = Date()
+
+        // Oldest: live PID & listening port
+        let olderLive = daemonA.appendingPathComponent("hub_50001.json")
+        try Data(#"{"pid":101,"httpsPort":50000,"csrfToken":"older-live"}"#.utf8).write(to: olderLive)
+        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-300)], ofItemAtPath: olderLive.path)
+
+        // Newer live PID & listening port (should win over olderLive)
+        let newerLive = daemonB.appendingPathComponent("hub_50003.json")
+        try Data(#"{"pid":102,"httpsPort":50002,"csrfToken":"newer-live"}"#.utf8).write(to: newerLive)
+        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-200)], ofItemAtPath: newerLive.path)
+
+        // Newer but dead PID (should be skipped)
+        let deadPID = daemonA.appendingPathComponent("hub_50005.json")
+        try Data(#"{"pid":999,"httpsPort":50004,"csrfToken":"dead-pid"}"#.utf8).write(to: deadPID)
+        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-100)], ofItemAtPath: deadPID.path)
+
+        // Newer but httpsPort not listening (should be skipped)
+        let closedPort = daemonA.appendingPathComponent("hub_50007.json")
+        try Data(#"{"pid":101,"httpsPort":50006,"csrfToken":"closed-port"}"#.utf8).write(to: closedPort)
+        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-50)], ofItemAtPath: closedPort.path)
+
+        // Newest but missing csrfToken (should be skipped)
+        let missingToken = daemonA.appendingPathComponent("hub_50009.json")
+        try Data(#"{"pid":101,"httpsPort":50000}"#.utf8).write(to: missingToken)
+        try FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: missingToken.path)
+
+        let table = """
+        101 /Applications/Antigravity.app/Contents/Resources/bin/language_server --standalone --override_ide_name antigravity
+        102 /Applications/Antigravity.app/Contents/Resources/bin/language_server --standalone --override_ide_name antigravity
+        """
+        let endpoint = try XCTUnwrap(
+            AntigravityBridge.discover(
+                processTable: table,
+                listeningPorts: { pid in
+                    switch pid {
+                    case 101: return [50000]
+                    case 102: return [50002]
+                    default: return []
+                    }
+                },
+                daemonRoots: AntigravityBridge.daemonRoots(home: home)
+            )
+        )
+        XCTAssertEqual(endpoint.ports, [50002])
+        XCTAssertEqual(endpoint.csrfToken, "newer-live")
+    }
+
+    func testDiscoverSupportsHubFileWithoutPIDOnlyWhenLanguageServerIsRunning() throws {
+        let home = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("antigravity-hub-nopid-\(UUID().uuidString)")
+        let daemon = home.appendingPathComponent(".gemini/antigravity/daemon")
+        try FileManager.default.createDirectory(at: daemon, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let hubURL = daemon.appendingPathComponent("hub_50254.json")
+        try Data(#"{"httpsPort":50253,"csrfToken":"tok"}"#.utf8).write(to: hubURL)
+        let roots = AntigravityBridge.daemonRoots(home: home)
+
+        // Without any language_server in the process table, the hub file is ignored.
+        XCTAssertNil(
+            AntigravityBridge.discover(
+                processTable: "1 /sbin/launchd",
+                listeningPorts: { _ in [50253] },
+                daemonRoots: roots
+            )
+        )
+
+        // With a live language_server listening on 50253, it resolves.
+        let endpoint = try XCTUnwrap(
+            AntigravityBridge.discover(
+                processTable: "74576 /opt/bin/language_server --standalone --override_ide_name antigravity",
+                listeningPorts: { pid in pid == 74576 ? [50253] : [] },
+                daemonRoots: roots
+            )
+        )
+        XCTAssertEqual(endpoint.ports, [50253])
+        XCTAssertEqual(endpoint.csrfToken, "tok")
+    }
+
+    func testIsIDERecognizesLanguageServerWithoutCSRFFlag() {
+        XCTAssertTrue(
+            AntigravityBridge.isIDE("74576 /opt/bin/language_server --standalone --override_ide_name antigravity")
+        )
+    }
+
     func testItParsesPortsFromLSOF() {
         let output = """
         language_server 29283 vinz 12u IPv4 0x1 0t0 TCP 127.0.0.1:63881 (LISTEN)
