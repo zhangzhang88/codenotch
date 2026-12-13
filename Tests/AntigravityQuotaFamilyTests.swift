@@ -93,6 +93,17 @@ final class AntigravityQuotaFamilyTests: XCTestCase {
         XCTAssertEqual(unavailable.group, "Gemini Models")
         XCTAssertEqual(unavailable.label, "No reading")
         XCTAssertNil(unavailable.usedFraction, "an absent allowance is not a zero")
+        XCTAssertTrue(unavailable.isLabelOnlyNoReading)
+
+        let snapshot = ProviderSnapshot(
+            id: "gemini",
+            displayName: "Antigravity",
+            glyph: .antigravity,
+            fidelity: .official,
+            status: .ok,
+            windows: [unavailable]
+        )
+        XCTAssertEqual(snapshot.compactRowCount, 1)
     }
 
     /// The id has to sit outside every family's namespace, or adding the

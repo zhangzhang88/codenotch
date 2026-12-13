@@ -535,6 +535,7 @@ private struct LimitWindowRow: View {
         } else if isCountRow {
             SplitRow(leading: window.label, trailing: window.detail ?? window.usedText ?? "\(window.used ?? 0)")
         } else {
+            let summaryText = window.detail ?? window.summary(showingRemaining: showsRemaining)
             VStack(alignment: .leading, spacing: 0) {
                 SplitRow(leading: window.label, trailing: resetText)
 
@@ -553,12 +554,14 @@ private struct LimitWindowRow: View {
                     .padding(.top, NotchLayout.labelToBar)
                 }
 
-                Text("\(window.usedFraction == nil ? "" : fidelity.qualifier)\(window.detail ?? window.summary(showingRemaining: showsRemaining))\(paceText)")
-                    .font(Typography.cardBody(scale: typographyScale))
-                    .foregroundStyle(Palette.textPrimary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-                    .padding(.top, NotchLayout.barToUsed)
+                if !(window.usedFraction == nil && window.resetsAt == nil && summaryText == window.label) {
+                    Text("\(window.usedFraction == nil ? "" : fidelity.qualifier)\(summaryText)\(paceText)")
+                        .font(Typography.cardBody(scale: typographyScale))
+                        .foregroundStyle(Palette.textPrimary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                        .padding(.top, NotchLayout.barToUsed)
+                }
             }
         }
     }

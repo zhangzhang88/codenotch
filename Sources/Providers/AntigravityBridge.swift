@@ -17,7 +17,7 @@ import os
 /// the figure comes from Antigravity, so Antigravity has to be there.
 enum AntigravityBridge {
     /// Where the language server is listening, and the token it demands.
-    struct Endpoint: Equatable {
+    struct Endpoint: Equatable, Hashable {
         /// Every port the server listens on. It opens two and only one serves
         /// this RPC, and which is which is not advertised — so both are tried
         /// rather than guessed at.
@@ -26,6 +26,18 @@ enum AntigravityBridge {
         /// IDE's language server refuses without one, so it is still sent
         /// wherever there is one to send.
         let csrfToken: String?
+    }
+
+    struct Candidate: Equatable {
+        let endpoint: Endpoint
+        let isOwned: Bool
+    }
+
+    static let defaultOwnedAppDataDir = "codenotch-bridge"
+
+    static func isOwnedBridge(_ line: Substring, appDataDir: String = defaultOwnedAppDataDir) -> Bool {
+        line.contains("language_server")
+            && value(of: "--app_data_dir", in: String(line)) == appDataDir
     }
 
     /// Antigravity is built on Codeium's stack, and the header still says so.
@@ -42,51 +54,75 @@ enum AntigravityBridge {
     /// The token used to be passed on the command line, and since Antigravity
     /// 2.36 it is written to `~/.gemini/antigravity*/daemon/hub_<port>.json`
     /// while the server is started with `--read_host_bridge_token_from_stdin`.
-    /// Check the command line first (older builds and our own `Owned` server),
-    /// then match live `language_server` PIDs against daemon hub files, and
-    /// finally fall back to the `agy` CLI.
+    /// Prefer external IDE/CLI servers over Codenotch's own `codenotch-bridge`
+    /// fallback so a running IDE always wins even if Codenotch started first.
     static func discover(
         processTable: String? = nil,
         listeningPorts: ((Int) -> [Int])? = nil,
         daemonRoots: [URL]? = nil
     ) -> Endpoint? {
+        discoverCandidates(
+            processTable: processTable,
+            listeningPorts: listeningPorts,
+            daemonRoots: daemonRoots
+        ).first?.endpoint
+    }
+
+    static func discoverCandidates(
+        processTable: String? = nil,
+        listeningPorts: ((Int) -> [Int])? = nil,
+        daemonRoots: [URL]? = nil
+    ) -> [Candidate] {
         let table = processTable ?? run("/bin/ps", ["-Ao", "pid,command"])
         let lines = table.split(separator: "\n")
 
-        // The IDE's language server when it carries `--csrf_token` on the
-        // command line (older Antigravity builds and our own `Owned` server).
-        if let line = lines.first(where: {
-            $0.contains("language_server") && $0.contains("--csrf_token")
-        }),
-           let token = value(of: "--csrf_token", in: String(line)),
-           let endpoint = endpoint(for: line, token: token, ports: listeningPorts) {
-            return endpoint
+        var candidates: [Candidate] = []
+        var seen: Set<Endpoint> = []
+        func append(_ endpoint: Endpoint, isOwned: Bool) {
+            guard seen.insert(endpoint).inserted else { return }
+            candidates.append(Candidate(endpoint: endpoint, isOwned: isOwned))
         }
 
-        // Antigravity 2.36+ writes `hub_<port>.json` under
-        // `~/.gemini/antigravity*/daemon/` instead of passing `--csrf_token`.
-        let liveLanguageServerPIDs = lines.compactMap { line -> Int? in
-            guard line.contains("language_server") else { return nil }
+        // 1. External IDE language server carrying `--csrf_token` on the command line (older builds).
+        for line in lines where line.contains("language_server")
+            && line.contains("--csrf_token")
+            && !isOwnedBridge(line) {
+            if let token = value(of: "--csrf_token", in: String(line)),
+               let endpoint = endpoint(for: line, token: token, ports: listeningPorts) {
+                append(endpoint, isOwned: false)
+            }
+        }
+
+        // 2. External Antigravity 2.36+ IDE writing `hub_<port>.json` under `~/.gemini/antigravity*/daemon/`.
+        let liveExternalLanguageServerPIDs = lines.compactMap { line -> Int? in
+            guard line.contains("language_server"), !isOwnedBridge(line) else { return nil }
             return pid(from: line)
         }
-        if !liveLanguageServerPIDs.isEmpty,
+        if !liveExternalLanguageServerPIDs.isEmpty,
            let endpoint = hubEndpoint(
                in: daemonRoots ?? self.daemonRoots(),
-               liveLanguageServerPIDs: liveLanguageServerPIDs,
+               liveLanguageServerPIDs: liveExternalLanguageServerPIDs,
                listeningPorts: listeningPorts
            ) {
-            return endpoint
+            append(endpoint, isOwned: false)
         }
 
-        // Then the CLI, which serves the same RPC and is a whole install of its
-        // own — somebody who uses `agy` and never installs the IDE has a real
-        // quota to read and was getting the counted-requests fallback instead.
-        // It asks for no token: on loopback it answers anyone.
-        if let line = lines.first(where: isCLI),
-           let endpoint = endpoint(for: line, token: nil, ports: listeningPorts) {
-            return endpoint
+        // 3. External `agy` CLI, which serves the same RPC without a CSRF token.
+        for line in lines where isCLI(line) {
+            if let endpoint = endpoint(for: line, token: nil, ports: listeningPorts) {
+                append(endpoint, isOwned: false)
+            }
         }
-        return nil
+
+        // 4. Codenotch's own standalone `codenotch-bridge` fallback.
+        for line in lines where isOwnedBridge(line) && line.contains("--csrf_token") {
+            if let token = value(of: "--csrf_token", in: String(line)),
+               let endpoint = endpoint(for: line, token: token, ports: listeningPorts) {
+                append(endpoint, isOwned: true)
+            }
+        }
+
+        return candidates
     }
 
     private struct HubFile: Decodable {
@@ -187,8 +223,10 @@ enum AntigravityBridge {
     }
 
     /// IDE runs as language_server with --csrf_token or --override_ide_name, or Antigravity.app.
+    /// Excludes Codenotch's own `codenotch-bridge` fallback server.
     static func isIDE(_ line: Substring) -> Bool {
-        (line.contains("language_server") &&
+        guard !isOwnedBridge(line) else { return false }
+        return (line.contains("language_server") &&
             (line.contains("--csrf_token") || line.contains("--override_ide_name"))) ||
         line.contains("Antigravity.app")
     }
@@ -409,7 +447,7 @@ enum AntigravityBridge {
     /// they hold ports nothing can read and ignore SIGTERM until continued
     /// (#546). Only a server whose parent is launchd is taken. One started by
     /// another Codenotch still running has that instance as its parent.
-    static func orphanPIDs(in processTable: String, appDataDir: String = "codenotch-bridge") -> [Int32] {
+    static func orphanPIDs(in processTable: String, appDataDir: String = defaultOwnedAppDataDir) -> [Int32] {
         processTable.split(separator: "\n").compactMap { line in
             let fields = line.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
             guard fields.count == 3, let pid = Int32(fields[0]), fields[1] == "1",
@@ -443,7 +481,7 @@ enum AntigravityBridge {
     /// answer needs no project or conversation state, and sharing the IDE's
     /// would put two writers on its SQLite files if the IDE is launched while
     /// this one is still up.
-    static func arguments(token: String, appDataDir: String = "codenotch-bridge") -> [String] {
+    static func arguments(token: String, appDataDir: String = defaultOwnedAppDataDir) -> [String] {
         [
             "--standalone",
             "--override_ide_name", "antigravity",

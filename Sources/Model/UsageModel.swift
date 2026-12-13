@@ -255,6 +255,13 @@ struct LimitWindow: Identifiable, Codable, Equatable {
     /// What the tooltip says on the line under the bar.
     var summary: String { summary() }
 
+    /// A placeholder row whose label already states the absence (e.g. "No reading")
+    /// and has no bar, count, detail, or reset to display on a second line.
+    var isLabelOnlyNoReading: Bool {
+        usedFraction == nil && used == nil && remaining == nil && detail == nil && resetsAt == nil
+            && label == summary()
+    }
+
     /// Both ends stay on the line either way — the card is the detailed view,
     /// and dropping a figure there would hide information. The setting only
     /// decides which end leads: the remaining figure first when the notch is
@@ -578,7 +585,9 @@ struct ProviderSnapshot: Identifiable, Equatable {
     /// How many windows are count-only (no fraction, no bar) — they render as
     /// single-line rows and take less vertical space than full bar rows.
     var compactRowCount: Int {
-        windows.filter { $0.usedFraction == nil && ($0.used != nil || $0.detail != nil) }.count
+        windows.filter {
+            ($0.usedFraction == nil && ($0.used != nil || $0.detail != nil)) || $0.isLabelOnlyNoReading
+        }.count
     }
 
     /// A ring can only be drawn when the provider said what the limit was. A

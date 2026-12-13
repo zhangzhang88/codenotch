@@ -862,6 +862,83 @@ final class AntigravityBridgeTests: XCTestCase {
         )
     }
 
+    func testDiscoverPrefersHubIDEOverOwnedBridge() throws {
+        let home = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("antigravity-hub-owned-\(UUID().uuidString)")
+        let daemon = home.appendingPathComponent(".gemini/antigravity/daemon")
+        try FileManager.default.createDirectory(at: daemon, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let hubURL = daemon.appendingPathComponent("hub_57326.json")
+        try Data(#"{"pid":38056,"httpsPort":57325,"httpPort":57326,"csrfToken":"ide-token"}"#.utf8)
+            .write(to: hubURL)
+
+        let table = """
+        1066 /Applications/Antigravity.app/Contents/Resources/bin/language_server --standalone --override_ide_name antigravity --csrf_token owned-token --app_data_dir codenotch-bridge
+        38056 /Applications/Antigravity.app/Contents/Resources/bin/language_server --standalone --override_ide_name antigravity --app_data_dir antigravity --read_host_bridge_token_from_stdin
+        """
+
+        let roots = AntigravityBridge.daemonRoots(home: home)
+        let ports: (Int) -> [Int] = { pid in
+            switch pid {
+            case 1066: return [49154]
+            case 38056: return [57325]
+            default: return []
+            }
+        }
+
+        let candidates = AntigravityBridge.discoverCandidates(
+            processTable: table,
+            listeningPorts: ports,
+            daemonRoots: roots
+        )
+        XCTAssertEqual(candidates.count, 2)
+        XCTAssertEqual(candidates[0], AntigravityBridge.Candidate(
+            endpoint: AntigravityBridge.Endpoint(ports: [57325], csrfToken: "ide-token"),
+            isOwned: false
+        ))
+        XCTAssertEqual(candidates[1], AntigravityBridge.Candidate(
+            endpoint: AntigravityBridge.Endpoint(ports: [49154], csrfToken: "owned-token"),
+            isOwned: true
+        ))
+
+        let preferred = try XCTUnwrap(
+            AntigravityBridge.discover(processTable: table, listeningPorts: ports, daemonRoots: roots)
+        )
+        XCTAssertEqual(preferred.ports, [57325])
+        XCTAssertEqual(preferred.csrfToken, "ide-token")
+    }
+
+    func testDiscoverFallsBackToOwnedBridgeWhenNoExternalServerIsRunning() throws {
+        let ownedLine: Substring = "1066 /Applications/Antigravity.app/Contents/Resources/bin/language_server --standalone --override_ide_name antigravity --csrf_token owned-token --app_data_dir codenotch-bridge"
+        XCTAssertFalse(AntigravityBridge.isIDE(ownedLine))
+        XCTAssertTrue(AntigravityBridge.isOwnedBridge(ownedLine))
+
+        let endpoint = try XCTUnwrap(
+            AntigravityBridge.discover(
+                processTable: String(ownedLine),
+                listeningPorts: { pid in pid == 1066 ? [49154] : [] }
+            )
+        )
+        XCTAssertEqual(endpoint.ports, [49154])
+        XCTAssertEqual(endpoint.csrfToken, "owned-token")
+    }
+
+    func testDiscoverPrefersCLIOverOwnedBridge() throws {
+        let table = """
+        1066 /Applications/Antigravity.app/Contents/Resources/bin/language_server --standalone --csrf_token owned-token --app_data_dir codenotch-bridge
+        34221 /usr/local/bin/agy
+        """
+        let endpoint = try XCTUnwrap(
+            AntigravityBridge.discover(
+                processTable: table,
+                listeningPorts: { pid in pid == 1066 ? [49154] : [54166] }
+            )
+        )
+        XCTAssertEqual(endpoint.ports, [54166])
+        XCTAssertNil(endpoint.csrfToken)
+    }
+
     func testItParsesPortsFromLSOF() {
         let output = """
         language_server 29283 vinz 12u IPv4 0x1 0t0 TCP 127.0.0.1:63881 (LISTEN)

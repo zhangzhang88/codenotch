@@ -35,6 +35,7 @@ actor AntigravityProvider: UsageProvider {
     /// Re-discovering the port and token means spawning `ps` and `lsof`, which
     /// is not something to do every minute. Cached until it stops working.
     private var bridge: AntigravityBridge.Endpoint?
+    private var bridgeIsOwned = false
     /// Whether the language server has ever answered.
     ///
     /// Once it has, a failure is Antigravity being closed or restarted — its
@@ -397,32 +398,67 @@ actor AntigravityProvider: UsageProvider {
     /// answer to fall back to.
     private func localQuota(processTable: String? = nil) async -> [LimitWindow]? {
         if let localQuotaOverride { return await localQuotaOverride() }
-        if let bridge {
+
+        if let cached = self.bridge {
+            if self.bridgeIsOwned {
+                let external = AntigravityBridge.discoverCandidates(processTable: processTable)
+                    .filter { !$0.isOwned }
+                if let windows = await queryFirstWorkingCandidate(external) {
+                    return windows
+                }
+            }
             do {
-                let windows = try await AntigravityBridge.quota(from: bridge, session: localSession)
+                let windows = try await AntigravityBridge.quota(from: cached, session: localSession)
                 if !windows.isEmpty { return windows }
             } catch {
                 Log.usage.debug("Antigravity cached bridge endpoint gone: \(String(describing: error), privacy: .public)")
                 self.bridge = nil
+                self.bridgeIsOwned = false
             }
         }
-        guard let fresh = await resolveEndpoint(processTable: processTable) else {
-            Log.usage.debug("Antigravity localQuota discover failed to find process")
+
+        let candidates = AntigravityBridge.discoverCandidates(processTable: processTable)
+        if let windows = await queryFirstWorkingCandidate(candidates) {
+            return windows
+        }
+
+        // Only start our own bridge when no owned bridge candidate was already running.
+        guard !candidates.contains(where: \.isOwned),
+              let ownedEndpoint = await startOwnedEndpoint() else {
             return nil
         }
-        self.bridge = fresh
         do {
-            return try await AntigravityBridge.quota(from: fresh, session: localSession)
+            let windows = try await AntigravityBridge.quota(from: ownedEndpoint, session: localSession)
+            guard !windows.isEmpty else { return nil }
+            self.bridge = ownedEndpoint
+            self.bridgeIsOwned = true
+            return windows
         } catch {
-            Log.usage.debug("Antigravity localQuota fresh bridge error: \(String(describing: error), privacy: .public)")
+            Log.usage.debug("Antigravity localQuota owned bridge error: \(String(describing: error), privacy: .public)")
             return nil
         }
     }
 
-    /// Where to ask: the IDE's own server while it runs, otherwise one we start.
-    private func resolveEndpoint(processTable: String? = nil) async -> AntigravityBridge.Endpoint? {
-        if let running = AntigravityBridge.discover(processTable: processTable) { return running }
+    private func queryFirstWorkingCandidate(_ candidates: [AntigravityBridge.Candidate]) async -> [LimitWindow]? {
+        for candidate in candidates {
+            do {
+                let windows = try await AntigravityBridge.quota(from: candidate.endpoint, session: localSession)
+                guard !windows.isEmpty else { continue }
+                self.bridge = candidate.endpoint
+                self.bridgeIsOwned = candidate.isOwned
+                if !candidate.isOwned && AntigravityBridge.owned.current != nil {
+                    AntigravityBridge.owned.stop()
+                }
+                return windows
+            } catch {
+                Log.usage.debug("Antigravity bridge candidate error: \(String(describing: error), privacy: .public)")
+            }
+        }
+        return nil
+    }
 
+    /// Starts our own standalone language server when no live one is running.
+    private func startOwnedEndpoint() async -> AntigravityBridge.Endpoint? {
         guard let binary = AntigravityBridge.serverBinaryURL(),
               AntigravityBridge.owned.endpointOrStart(binary: binary) != nil,
               let pid = AntigravityBridge.owned.pid
